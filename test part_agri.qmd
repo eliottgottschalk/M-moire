@@ -1,0 +1,924 @@
+---
+title: "Untitled"
+format: html
+editor: visual
+---
+
+# import des packages
+
+```{r}
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(eurostat)
+library(tidyverse)
+library(purrr)
+library(stringr)
+library(ggplot2)
+library(corrplot)
+library(patchwork)
+library(outliers)
+library(EnvStats)
+library(tseries)
+library(gridExtra)
+library(MASS)
+library(leaps)
+library(lmtest)
+library(car)
+library(AER)
+library(glmnet)
+library(WDI)
+```
+
+# import des bases
+```{r, total CO2}
+co2_brut <- read_excel("01-Citepa_Emissions-par-substance_Secten-GES_2025-d.xlsx",
+  sheet      = "CO2-UE",
+  range      = "B6:BO14", 
+  col_names  = TRUE
+)
+
+names(co2_brut)[1] <- "secteur"
+cols_annees <- grep("^[12][0-9]{3}$", names(co2_brut), value = TRUE)
+
+emissions_co2 <- co2_brut |>
+  filter(secteur == "TOTAL national hors UTCATF") |>
+  pivot_longer(cols = all_of(cols_annees), names_to = "annee", values_to = "co2_mt") |>
+  mutate(annee = as.integer(annee)) |>
+  filter(!is.na(co2_mt)) |>
+  dplyr::select(annee, co2_mt) |>
+  arrange(annee)
+
+print(emissions_co2)
+```
+
+```{r, facture énergétique}
+df <- read_xlsx("SDES_bilan_energétique.xlsx")
+
+prix <- df %>%
+  filter(
+    TYPFLUX == "Facture énergétique",
+    NIVGEO == "France",
+    TYPDONNEE == "Réelles"
+  ) %>%
+  mutate(
+    ENERGIE = case_when(
+      LIBSERIE == "Facture en pétrole brut de la France, en millions d'euros constants" ~ "Pétrole brut",
+      LIBSERIE == "Facture en produits raffinés de la France, en millions d'euros constants" ~ "Produits raffinés",
+      TRUE ~ ENERGIE
+    )
+  ) %>%
+  filter(
+    ENERGIE %in% c("Charbon", "Pétrole brut", "Produits raffinés", "Gaz naturel", "Électricité")
+  ) %>%
+  pivot_longer(
+    cols = matches("^\\d{4}$"),
+    names_to = "annee",
+    values_to = "valeur"
+  ) %>%
+  mutate(
+    annee = as.integer(annee),
+    valeur = na_if(valeur, 0)
+  ) %>%
+  group_by(annee, ENERGIE) %>%
+  summarise(
+    valeur = if (all(is.na(valeur))) NA_real_ else sum(valeur, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = ENERGIE,
+    values_from = valeur
+  ) %>%
+  filter(annee >= 1970) %>%
+  arrange(annee)
+
+print(prix)
+```
+
+```{r, PIB par habitant}
+df_pib <- read.csv("PIB hab.csv", na.strings = "..", check.names = FALSE)
+
+# 2. Filtrer pour la France et nettoyer les colonnes
+PIB_hab <- df_pib %>%
+  filter(`Country Code` == "FRA") %>%
+  # On retire les colonnes d'identification
+  dplyr::select(-`Series Name`, -`Series Code`, -`Country Name`, -`Country Code`) %>%
+  # Pivoter pour avoir les années en ligne
+  pivot_longer(cols = everything(), 
+               names_to = "Year", 
+               values_to = "GDP_per_capita_PPP") %>%
+  # Nettoyer le format de l'année (ex: "1960 [YR1960]" -> 1960)
+  mutate(Year = as.numeric(str_extract(Year, "^[0-9]{4}"))) %>%
+  # Retirer les lignes sans données
+  filter(!is.na(GDP_per_capita_PPP))
+
+print(tail(PIB_hab))
+```
+
+```{r, part du train}
+# Télécharger la part modale des transports intérieurs de voyageurs
+modal <- get_eurostat("tran_hv_psmod", time_format = "num")
+
+# Filtrer France + rail
+part_train <- modal[modal$geo == "FR" & modal$vehicle == "TRN", ]
+
+# Vérifier
+head(part_train)
+```
+
+```{r, part industrie}
+df <- read_csv("part industrie.csv", skip = 4)
+
+part_industrie <- df %>%
+  filter(`Country Code` == "FRA") %>%
+  dplyr::select(matches("^[0-9]{4}$")) %>%
+  pivot_longer(cols = everything(),
+               names_to = "year",
+               values_to = "part_industrie") %>%
+  mutate(year = as.integer(year)) %>%
+  filter(!is.na(part_industrie))
+
+head(part_industrie)
+```
+
+```{r, km total}
+g1 <- read_excel(
+  "2023_comptes_transports_g_bilan_circulation_et_materiels_transport.xlsx",
+  sheet = "G1.a ",
+  col_names = FALSE
+)
+
+annees <- as.character(unlist(g1[3, -1]))
+
+g1_total <- g1 %>%
+  slice(-1, -2, -3) %>%
+  rename(groupe = ...1) %>%
+  filter(
+    !is.na(groupe),
+    groupe %in% c(
+      "Voitures pavillon français",
+      "Véhicules utilitaires légers pavillon français",
+      "Poids lourds pavillon français",
+      "Autobus et autocars pavillon français"
+    )
+  )
+
+colnames(g1_total) <- c("groupe", annees)
+
+g1_total <- g1_total %>%
+  mutate(across(-groupe, ~ as.numeric(.)))
+
+km_moyen <- g1_total %>%
+  pivot_longer(
+    cols = -groupe,
+    names_to = "annee",
+    values_to = "km"
+  ) %>%
+  mutate(
+    annee = as.integer(annee),
+    km = as.numeric(km)
+  ) %>%
+  group_by(annee) %>%
+  summarise(km_moyen = sum(km, na.rm = TRUE), .groups = "drop") %>%
+  arrange(annee)
+
+print(km_moyen)
+```
+
+```{r}
+df <- read.csv("urbanisation.csv", skip = 4, check.names = FALSE)
+
+# 3. Supprimer les colonnes vides (qui causent l'erreur dans filter)
+df <- df[, names(df) != ""]
+
+# 4. Filtrer pour la France et transformer en format "long"
+taux_urbanisation <- df %>%
+  filter(`Country Code` == "FRA") %>%
+  dplyr::select(-`Country Name`, -`Country Code`, -`Indicator Name`, -`Indicator Code`) %>%
+  pivot_longer(cols = everything(), 
+               names_to = "Year", 
+               values_to = "Urban_Pop") %>%
+  mutate(Year = as.numeric(Year)) %>%
+  filter(!is.na(Urban_Pop))
+
+# Vérification du résultat
+head(taux_urbanisation)
+```
+
+```{r, stock de capital}
+df_capital <- read_xlsx("stock de capital.xlsx", sheet = "Data")
+
+# 3. Filtrer pour la France (Code ISO : FRA)
+# Le fichier utilise 'countrycode' pour les codes pays
+france_capital <- df_capital %>%
+  filter(countrycode == "FRA")
+
+# 4. Vérification du résultat
+Stock_capital <- france_capital %>%
+  dplyr::select(year,cn)
+
+print(head(Stock_capital))
+```
+
+```{r, consommations d'énergies}
+df_energy <- read.csv("consomations énergies.csv", check.names = FALSE)
+
+# 3. Extraire les données pour la France
+france_energy <- df_energy %>%
+  filter(iso_code == "FRA") %>%
+  dplyr::select(
+    year, 
+    fossil_fuel_consumption, # Combustibles fossiles (Charbon + Pétrole + Gaz)
+    nuclear_consumption,     # Énergie nucléaire
+    renewables_consumption   # Énergies renouvelables (Solaire, Vent, Hydro, etc.)
+  ) %>%
+  # Optionnel : retirer les lignes anciennes où les données ne sont pas renseignées
+  filter(!is.na(fossil_fuel_consumption))
+
+# Afficher les dernières années disponibles
+print(tail(france_energy))
+```
+
+```{r, trafic aérien}
+#--------------------------------------------------
+# 1. Dézipper le dossier
+#--------------------------------------------------
+zip_file <- "nombre de vols.zip"
+dest_dir <- "vols_csv"
+
+if (!dir.exists(dest_dir)) dir.create(dest_dir)
+
+unzip(zip_file, exdir = dest_dir)
+
+#--------------------------------------------------
+# 2. Lister tous les CSV
+#--------------------------------------------------
+files <- list.files(dest_dir, pattern = "\\.csv$", full.names = TRUE)
+
+#--------------------------------------------------
+# 3. Fonction lecture propre
+#--------------------------------------------------
+lecture_fichier <- function(fichier){
+
+  read_delim(
+    fichier,
+    delim = ";",
+    locale = locale(decimal_mark = ",", grouping_mark = " "),
+    show_col_types = FALSE,
+    trim_ws = TRUE
+  ) %>%
+    mutate(source = basename(fichier))
+}
+
+#--------------------------------------------------
+# 4. Importer tous les fichiers
+#--------------------------------------------------
+base_vols <- map_dfr(files, lecture_fichier)
+
+#--------------------------------------------------
+# 5. Nettoyage dates
+#--------------------------------------------------
+base_vols <- base_vols %>%
+  filter(!is.na(ANMOIS)) %>%
+  mutate(
+    ANMOIS = as.character(ANMOIS),
+    annee  = substr(ANMOIS, 1, 4) |> as.integer(),
+    mois   = substr(ANMOIS, 5, 6) |> as.integer()
+  )
+
+#--------------------------------------------------
+# 6. Extraire les deux trafics demandés
+# NAT  = trafic intérieur France
+# INTL = trafic international impliquant la France
+# LSN_DRT = nombre de vols
+#--------------------------------------------------
+trafic_aerien <- base_vols %>%
+  filter(LSN_SEG %in% c("NAT", "INTL")) %>%
+  mutate(
+    type_trafic = case_when(
+      LSN_SEG == "NAT"  ~ "Trafic intérieur",
+      LSN_SEG == "INTL" ~ "Trafic international"
+    )
+  ) %>%
+  group_by(annee, type_trafic) %>%
+  summarise(
+    nb_vols = sum(LSN_DRT, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = type_trafic,
+    values_from = nb_vols,
+    values_fill = 0
+  ) %>%
+  arrange(annee)
+
+print(trafic_aerien)
+```
+
+```{r, part de l'agriculture}
+part_agri <- WDI(country = "FR", 
+                indicator = "NV.AGR.TOTL.ZS",
+                start = 1990, end = 2023) %>%
+  dplyr::select(year, NV.AGR.TOTL.ZS) %>%
+  rename(annee     = year,
+         part_agri = NV.AGR.TOTL.ZS)
+
+print(part_agri)
+```
+
+
+```{r, taux de polarisation}
+load("polarisation.Rdata")
+#ls()
+
+france_vdem <- vdem %>%
+  filter(country_text_id == "FRA" | country_name == "France")
+
+# 3. Sélectionner les variables liées à la polarisation
+# Dans V-Dem, les variables de polarisation commencent souvent par "v2x_polyarchy" 
+# ou plus spécifiquement "v2caclpols" (Polarisation politique)
+france_polarisation <- france_vdem %>%
+  dplyr::select(year, 
+         v2cacamps)
+
+# 4. Affichage des dernières lignes pour vérifier
+print(tail(france_polarisation))
+```
+
+```{r, températures}
+temperatures <- read_csv("temperatures_france.csv")
+
+# Rajout des valeurs manquantes
+# Valeurs officielles Météo-France (Indicateur Thermique National)
+# Source : bilans climatiques annuels Météo-France
+temp_complement <- tibble(
+  annee      = c(2021, 2022, 2023),
+  temp_moy = c(13.0,  14.5,  14.4)
+)
+
+# Fusion
+temp_moy <- temperatures %>%
+  filter(!annee %in% c(2021, 2022, 2023)) %>% 
+  bind_rows(temp_complement) %>%
+  arrange(annee)
+
+print(temp_moy)
+```
+
+## jointure
+
+```{r}
+# Harmonisation des noms d'année
+co2_j <- emissions_co2 %>% 
+  rename(annee = annee )
+  
+prix_j <- prix %>%
+  rename(annee = annee)
+
+PIB_j <- PIB_hab %>%
+  rename(annee = Year)
+
+train_j <- part_train %>%
+  dplyr::select(annee = TIME_PERIOD, part_train = values)
+
+industrie_j <- part_industrie %>%
+  rename(annee = year)   
+
+km_j <- km_moyen %>%
+  rename(annee = annee)
+
+urba_j <- taux_urbanisation %>%
+  rename(annee = Year)
+
+capital_j <- Stock_capital %>%
+  rename(annee = year)   
+
+energy_j <- france_energy %>%
+  rename(annee = year)   
+
+aerien_j <- trafic_aerien %>%
+  rename(annee = annee)
+
+agri_j <- part_agri
+
+polar_j <- france_polarisation %>%
+  rename(annee = year)  
+
+temp_j <- temp_moy %>%
+  rename(annee = annee)
+
+# ── Jointure complète sur l'année ────────────────────────────────────────────
+
+bases <- list(
+  co2_j,
+  prix_j,
+  PIB_j,
+  train_j,
+  industrie_j,
+  km_j,
+  urba_j,
+  capital_j,
+  energy_j,
+  aerien_j,
+  agri_j,
+  polar_j,
+  temp_j
+)
+
+base_initiale <- reduce(bases, full_join, by = "annee") %>%
+  arrange(annee)
+
+#Vérification
+glimpse(base_initiale)
+
+# Voir les plages temporelles disponibles par variable
+base_initiale %>%
+  summarise(across(everything(), ~ paste(min(annee[!is.na(.)]), 
+                                          max(annee[!is.na(.)]), 
+                                          sep = "–")))
+
+# fait commencer la série en 1990 et finir en 2023
+base_initiale <- base_initiale %>%
+  filter(annee >= 1990) %>% 
+  filter(annee < 2024)
+```
+
+```{r, changement de nom des colonnes}
+base_initiale <- base_initiale %>%
+  rename(
+    "co2"                  = "co2_mt",
+    "cout_Charbon"         = "Charbon",
+    "cout_Gaz_naturel"     = "Gaz naturel",
+    "cout_Produits_raffinés" = "Produits raffinés",
+    "cout_Pétrole_brut"    = "Pétrole brut",
+    "cout_Electricité"     = "Électricité",
+    "PIB_par_hab"          = "GDP_per_capita_PPP",
+    "Stock_de_capital"     = "cn",
+    "Taux_polarisation"    = "v2cacamps"
+  )
+
+# write.csv(base_initiale, "base_initiale.csv", row.names = FALSE)
+```
+
+# description série initiale
+
+```{r}
+ggplot(base_initiale, aes(x = annee, y = co2)) +
+  geom_line(color = "steelblue") +
+  theme_minimal()
+```
+
+```{r}
+summary(base_initiale)
+```
+```{r}
+sum(is.na(base_initiale))
+```
+plus de NA donc on passe à l'analyse descriptive
+
+
+# analyse descriptive univariée
+
+```{r}
+# création de la liste des variables, groupes
+vars <- setdiff(names(base_initiale), "annee")
+
+groupes <- split(vars, ceiling(seq_along(vars) / 4))
+```
+
+### données statistiques
+```{r}
+tableau <- lapply(vars, function(var) {
+  x <- base_initiale[[var]]
+  if(is.numeric(x)) {
+    data.frame(
+      Variable = var,
+      Moyenne = mean(x),
+      Médiane = median(x),
+      Minimum = min(x),
+      Maximum = max(x),
+      Ecart_type = sd(x),
+      stringsAsFactors = FALSE
+    )
+  }
+}) |> bind_rows()
+tableau
+```
+
+###histogrammes
+```{r}
+for (g in groupes) {
+  plots <- list()
+  
+  df_long <- base_initiale %>%
+    dplyr::select(annee, all_of(g)) %>%
+    pivot_longer(-annee, names_to = "variable", values_to = "valeur")
+  
+  for (var in g) {
+    df_var <- df_long %>% filter(variable == var)
+    plots[[var]] <- ggplot(df_var, aes(x = valeur)) +
+      geom_histogram(bins = 15, fill = "steelblue", colour = "white") +
+      labs(title = var, x = "", y = "") +
+      theme_minimal()
+  }
+  
+  print(wrap_plots(plots, ncol = 2))
+}
+```
+### boxplots
+```{r}
+par(mfrow=c(2,2))
+for(var in vars) {
+  boxplot(base_initiale[[var]],
+          main = var,
+          ylab = var,
+          col = "lightblue")
+}
+```
+vérification par le test de grubbs pour les variables avec un seul point:
+```{r}
+grubbs.test(base_initiale$cout_Gaz_naturel,type=10, two.sided = TRUE)
+# valeur atypique, car p_value < 0,05
+# économiquement acceptable car guerre en ukraine, effet prix (augmentation entre 2021), chute production nucléaire
+
+grubbs.test(base_initiale$cout_Electricité,type=10, two.sided = TRUE)
+# même idée
+
+grubbs.test(base_initiale$nuclear_consumption,type=10, two.sided = TRUE)
+# en 2022, problèmes de corrosion découverts, retard de la maintenance suite au covid
+```
+
+test de rosner pour celles ayant moins de 10 points
+```{r}
+rosnerTest(base_initiale$cout_Charbon, k = 2, alpha = 0.05)
+# non aberrantes statistiquement et sur année 2008/2020
+  
+rosnerTest(base_initiale$km_moyen, k = 4, alpha = 0.05)
+# valeurs atypiques en 2021/2022 > covid donc moins de circulation
+
+rosnerTest(base_initiale$`Trafic intérieur`, k = 5, alpha = 0.05)
+# aucun n'est statistiquement abberant
+
+rosnerTest(base_initiale$temp_moy, k = 4, alpha = 0.05)
+# année 2022 et 2023 plus chaudes donc pas atypiques
+```
+
+### évolution temporelle des variables
+```{r}
+for (g in groupes) {
+  plots <- list()
+  
+  df_long <- base_initiale %>%
+    dplyr::select(annee, all_of(g)) %>%
+    pivot_longer(-annee, names_to = "variable", values_to = "valeur")
+  
+  for (var in g) {
+    df_var <- df_long %>% filter(variable == var)
+    plots[[var]] <- ggplot(df_var, aes(x = annee, y = valeur)) +
+      geom_line(color = "steelblue") +
+      labs(title = var, x = "", y = "") +
+      theme_minimal()
+  }
+  
+  print(wrap_plots(plots, ncol = 2))
+}
+```
+
+
+
+# Analyse descriptive bivariée
+
+```{r}
+mat <- base_initiale %>%
+  dplyr::select(all_of(vars)) %>%
+  cor(use = "pairwise.complete.obs")
+
+# Corrélations avec co2 uniquement (sélection de variables)
+mat %>%
+  as.data.frame() %>%
+  mutate(var1 = rownames(.)) %>%
+  pivot_longer(-var1, names_to = "var2", values_to = "cor") %>%
+  filter(var2 == "co2") %>%
+  arrange(desc(abs(cor)))
+
+# Corrélations entre variables (multicolinéarité)
+mat %>%
+  as.data.frame() %>%
+  mutate(var1 = rownames(.)) %>%
+  pivot_longer(-var1, names_to = "var2", values_to = "cor") %>%
+  filter(var1 < var2, var1 != "co2", var2 != "co2", abs(cor) > 0.8) %>%
+  arrange(desc(abs(cor)))
+```
+
+### corrélation
+```{r}
+cor_matrix <- cor(base_initiale %>% dplyr::select(-annee), use = "pairwise.complete.obs")
+corrplot(cor_matrix, method = "color", type = "upper", tl.cex = 0.7)
+```
+### graphique relations variable - co2 
+```{r}
+vars2 <- setdiff(names(base_initiale), c("annee", "co2"))
+
+groupes2 <- split(vars, ceiling(seq_along(vars) / 4))
+
+for (g in groupes2) {
+  plots <- list()
+  
+  for (var in g) {
+    df_var <- data.frame(
+      valeur = base_initiale[[var]],
+      co2    = base_initiale$co2
+    )
+    
+    plots[[var]] <- ggplot(df_var, aes(x = valeur, y = co2)) +
+      geom_point() +
+      geom_smooth(method = "lm", se = TRUE, colour = "red") +
+      labs(title = var, x = var, y = "co2") +
+      theme_minimal()
+  }
+  
+  print(wrap_plots(plots, ncol = 2))
+}
+```
+
+# tests de stationnarité
+
+##stationnaires en l'état?
+```{r}
+# Test ADF (H0 : non stationnaire)
+adf_results <- lapply(vars, function(var) {
+  x <- na.omit(base_initiale[[var]])
+  test <- adf.test(x)
+  data.frame(
+    Variable = var,
+    ADF_stat = round(test$statistic, 3),
+    p_value  = round(test$p.value, 3),
+    Stationnaire = ifelse(test$p.value < 0.05, "Oui", "Non")
+  )
+}) |> bind_rows()
+
+print(adf_results)
+```
+
+```{r}
+# Test KPSS (H0 : stationnaire)
+kpss_results <- lapply(vars, function(var) {
+  x <- na.omit(base_initiale[[var]])
+  test <- kpss.test(x)
+  data.frame(
+    Variable = var,
+    KPSS_stat = round(test$statistic, 3),
+    p_value   = round(test$p.value, 3),
+    Stationnaire = ifelse(test$p.value > 0.05, "Oui", "Non")
+  )
+}) |> bind_rows()
+
+print(kpss_results)
+```
+analyse graphique pour les variables où il y a ambiguité:
+
+```{r}
+ggplot(base_initiale, aes(x = annee, y = cout_Pétrole_brut)) +
+  geom_line(color = "steelblue") +
+  geom_smooth(method = "lm", color = "red", linetype = "dashed") +
+  labs(title = "Coût pétrole brut", x = "Année", y = "") +
+  theme_minimal()+
+
+ggplot(base_initiale, aes(x = annee, y = km_moyen)) +
+  geom_line(color = "steelblue") +
+  geom_smooth(method = "lm", color = "red", linetype = "dashed") +
+  labs(title = "km moyen", x = "Année", y = "") +
+  theme_minimal()
+
+ggplot(base_initiale, aes(x = annee, y = nuclear_consumption)) +
+  geom_line(color = "steelblue") +
+  geom_smooth(method = "lm", color = "red", linetype = "dashed") +
+  labs(title = "nucléaire", x = "Année", y = "") +
+  theme_minimal()
+
+ggplot(base_initiale, aes(x = annee, y = `Trafic international`)) +
+  geom_line(color = "steelblue") +
+  geom_smooth(method = "lm", color = "red", linetype = "dashed") +
+  labs(title = "trafic international", x = "Année", y = "") +
+  theme_minimal()
+```
+
+### tests sur différenciation première
+```{r}
+# Test ADF sur les différences premières
+adf_diff_results <- lapply(vars, function(var) {
+  x <- na.omit(diff(base_initiale[[var]]))
+  test <- adf.test(x)
+  data.frame(
+    Variable = var,
+    ADF_stat = round(test$statistic, 3),
+    p_value  = round(test$p.value, 3),
+    Stationnaire = ifelse(test$p.value < 0.05, "Oui", "Non")
+  )
+}) |> bind_rows()
+
+print(adf_diff_results)
+```
+```{r}
+# KPSS sur les différences premières
+kpss_diff_results <- lapply(vars, function(var) {
+  x <- na.omit(diff(base_initiale[[var]]))
+  test <- kpss.test(x)
+  data.frame(
+    Variable = var,
+    KPSS_stat = round(test$statistic, 3),
+    p_value   = round(test$p.value, 3),
+    Stationnaire = ifelse(test$p.value > 0.05, "Oui", "Non")
+  )
+}) |> bind_rows()
+
+print(kpss_diff_results)
+```
+
+```{r}
+vars_ambigus <- c("co2", "cout_Gaz_naturel", "cout_Produits_raffinés", 
+                  "cout_Electricité", "PIB_par_hab", "part_train", 
+                  "part_industrie", "Urban_Pop", "Stock_de_capital", 
+                  "fossil_fuel_consumption", "nuclear_consumption", 
+                  "Trafic intérieur", "temp_moy")
+
+plots <- list()
+
+for(var in vars_ambigus) {
+  df_diff <- data.frame(
+    annee = base_initiale$annee[-1],
+    valeur = diff(base_initiale[[var]])
+  )
+  
+  plots[[var]] <- ggplot(df_diff, aes(x = annee, y = valeur)) +
+    geom_line(color = "steelblue") +
+    geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+    labs(title = paste("Δ", var), x = "Année", y = "") +
+    theme_minimal()
+}
+
+n <- 4
+
+for(i in seq(1, length(plots), by = n)) {
+  grid.arrange(
+    grobs = plots[i:min(i + n - 1, length(plots))],
+    ncol = 2, nrow = 2
+  )
+}
+# les séries sont toutes stationnaires autour de 0 avec un fort pic sur l'année 2020
+```
+
+
+# création des variables de contrôle
+```{r}
+base_initiale <- base_initiale %>%
+  mutate(
+    crise_2008   = ifelse(annee %in% c(2008, 2009), 1, 0),
+    covid_2020   = ifelse(annee %in% c(2020, 2021), 1, 0),
+    ukraine_2022 = ifelse(annee >= 2022, 1, 0)
+  )
+```
+
+## test de cointégration
+```{r}
+vars_I1 <- vars[!vars %in% c("co2", "cout_Pétrole_brut", "km_moyen")]
+
+eg_results <- lapply(vars_I1, function(var) {
+  df <- na.omit(base_initiale[, c("co2", var)])
+  residus <- lm(df[[1]] ~ df[[2]])$residuals
+  test <- adf.test(residus)
+  data.frame(
+    Variable    = var,
+    ADF_stat    = round(test$statistic, 3),
+    p_value     = round(test$p.value, 3),
+    Cointegrées = ifelse(test$p.value < 0.05, "Oui", "Non")
+  )
+}) |> bind_rows()
+
+print(eg_results)
+```
+# recherche du meilleur modèle
+```{r}
+# Créer la base en différences premières
+base_diff <- data.frame(
+  annee        = base_initiale$annee[-1],
+  d_co2        = diff(base_initiale$co2),
+  d_cout_Charbon        = diff(base_initiale$cout_Charbon),
+  d_cout_Gaz_naturel    = diff(base_initiale$cout_Gaz_naturel),
+  d_cout_Produits_raffinés = diff(base_initiale$cout_Produits_raffinés),
+  d_cout_Electricité    = diff(base_initiale$cout_Electricité),
+  d_PIB_par_hab         = diff(base_initiale$PIB_par_hab),
+  d_part_train          = diff(base_initiale$part_train),
+  d_part_industrie      = diff(base_initiale$part_industrie),
+  d_Urban_Pop           = diff(base_initiale$Urban_Pop),
+  d_fossil_fuel         = diff(base_initiale$fossil_fuel_consumption),
+  d_nuclear             = diff(base_initiale$nuclear_consumption),
+  d_renewables          = diff(base_initiale$renewables_consumption),
+  d_Trafic_int          = diff(base_initiale$`Trafic intérieur`),
+  d_Trafic_intl         = diff(base_initiale$`Trafic international`),
+  d_part_agri           = diff(base_initiale$part_agri),
+  d_polarisation        = diff(base_initiale$Taux_polarisation),
+  d_temp_moy            = diff(base_initiale$temp_moy),
+  cout_Pétrole_brut     = base_initiale$cout_Pétrole_brut[-1],  #en niveau
+  km_moyen              = base_initiale$km_moyen[-1],            #en niveau
+  crise_2008            = base_initiale$crise_2008[-1],
+  covid_2020            = base_initiale$covid_2020[-1],
+  ukraine_2022          = base_initiale$ukraine_2022[-1]
+)
+
+# Matrice de corrélations avec d_co2
+mat_cor <- cor(base_diff, use = "pairwise.complete.obs")
+
+# Corrélations avec d_co2 uniquement, triées
+mat_cor["d_co2", ] %>%
+  as.data.frame() %>%
+  rename(correlation = ".") %>%
+  mutate(Variable = rownames(.)) %>%
+  filter(Variable != "d_co2") %>%
+  arrange(desc(abs(correlation)))
+```
+## modèles unitaires
+```{r}
+vars <- setdiff(names(base_diff), c("annee", "d_co2", "crise_2008", "covid_2020", "ukraine_2022"))
+
+resultats_uni <- lapply(vars, function(var) {
+  df <- data.frame(
+    d_co2  = base_diff$d_co2,
+    valeur = base_diff[[var]]
+  )
+  modele <- lm(d_co2 ~ valeur, data = df)
+  data.frame(
+    Modele       = paste("d_co2 ~", var),
+    R2_ajuste    = round(summary(modele)$adj.r.squared, 4),
+    AIC          = round(AIC(modele), 2),
+    p_value      = round(summary(modele)$coefficients[2, 4], 4),
+    Significatif = ifelse(summary(modele)$coefficients[2, 4] < 0.05, "Oui", "Non")
+  )
+}) |> bind_rows() |>
+  arrange(desc(R2_ajuste))
+
+print(resultats_uni)
+```
+
+## modèles MCO
+### stepwise
+```{r}
+# both
+modele_complet <- lm(d_co2 ~ ., data = dplyr::select(base_diff, -annee))
+modele0    <- lm(d_co2 ~ 1, data = dplyr::select(base_diff, -annee))
+
+stepwise <- stepAIC(modele0,
+                    scope = list(lower = modele0,
+                                 upper = modele_complet),
+                    direction = "both")
+summary(stepwise)
+```
+```{r}
+# Forward
+forward <- stepAIC(modele0,
+                   scope = list(lower = modele0,
+                                upper = modele_complet),
+                   direction = "forward")
+summary(forward)
+```
+```{r}
+# Backward
+backward <- stepAIC(modele_complet,
+                    direction = "backward")
+summary(backward)
+
+```
+### LASSO
+```{r}
+X <- model.matrix(d_co2 ~ ., 
+                  data = dplyr::select(base_diff, -annee))[, -1]
+y <- base_diff$d_co2
+
+# Validation croisée pour choisir le lambda optimal
+lasso_cv <- cv.glmnet(X, y, alpha = 1)
+
+# Graphique pour visualiser le lambda optimal
+plot(lasso_cv)
+
+# Coefficients avec lambda minimal (meilleur modèle)
+cat("\n--- Lambda minimal ---\n")
+coef(lasso_cv, s = "lambda.min")
+
+# Coefficients avec lambda 1se (modèle plus parcimonieux)
+cat("\n--- Lambda 1se (plus parcimonieux) ---\n")
+coef(lasso_cv, s = "lambda.1se")
+```
+### elastic net
+```{r}
+enet_cv <- cv.glmnet(X, y, alpha = 0.5)
+coef(enet_cv, s = "lambda.1se")
+```
+### BIC
+```{r}
+selection <- regsubsets(d_co2 ~ .,
+                        data = dplyr::select(base_diff, -annee),
+                        nvmax = 7)
+plot(summary(selection)$bic, type = "b")
+which.min(summary(selection)$bic)
+coef(selection, which.min(summary(selection)$bic))
+```

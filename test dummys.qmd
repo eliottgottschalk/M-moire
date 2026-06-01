@@ -1,0 +1,623 @@
+---
+title: "essai variable contrôle"
+format: html
+editor: visual
+---
+
+# création des variables de contrôle
+```{r}
+base_initiale_2 <- base_initiale %>%
+  mutate(
+    crise_2008   = ifelse(annee %in% c(2008, 2009), 1, 0),
+    covid_chute  = ifelse(annee == 2020, 1, 0),  
+    covid_rebond = ifelse(annee == 2021, 1, 0),  
+    ukraine_2022 = ifelse(annee >= 2022, 1, 0)
+  )
+```
+
+## test de cointégration
+```{r}
+vars_I1 <- vars[!vars %in% c("co2", "cout_Pétrole_brut", "km_moyen")]
+
+eg_results <- lapply(vars_I1, function(var) {
+  df <- na.omit(base_initiale_2[, c("co2", var)])
+  residus <- lm(df[[1]] ~ df[[2]])$residuals
+  test <- adf.test(residus)
+  data.frame(
+    Variable    = var,
+    ADF_stat    = round(test$statistic, 3),
+    p_value     = round(test$p.value, 3),
+    Cointegrées = ifelse(test$p.value < 0.05, "Oui", "Non")
+  )
+}) |> bind_rows()
+
+print(eg_results)
+```
+# sélection de variables
+```{r}
+# Créer la base en différences premières
+base_diff_4 <- data.frame(
+  annee        = base_initiale$annee[-1],
+  d_co2        = diff(base_initiale$co2),
+  d_cout_Charbon        = diff(base_initiale$cout_Charbon),
+  d_cout_Gaz_naturel    = diff(base_initiale$cout_Gaz_naturel),
+  d_cout_Produits_raffinés = diff(base_initiale$cout_Produits_raffinés),
+  d_cout_Electricité    = diff(base_initiale$cout_Electricité),
+  d_PIB_par_hab         = diff(base_initiale$PIB_par_hab),
+  d_part_train          = diff(base_initiale$part_train),
+  d_part_industrie      = diff(base_initiale$part_industrie),
+  d_Urban_Pop           = diff(base_initiale$Urban_Pop),
+  d_fossil_fuel         = diff(base_initiale$fossil_fuel_consumption),
+  d_nuclear             = diff(base_initiale$nuclear_consumption),
+  d_renewables          = diff(base_initiale$renewables_consumption),
+  d_Trafic_int          = diff(base_initiale$`Trafic intérieur`),
+  d_Trafic_intl         = diff(base_initiale$`Trafic international`),
+  d_Azote               = diff(base_initiale$Azote_tonnes),
+  d_polarisation        = diff(base_initiale$Taux_polarisation),
+  d_temp_moy            = diff(base_initiale$temp_moy),
+  cout_Pétrole_brut     = base_initiale$cout_Pétrole_brut[-1],  #en niveau
+  km_moyen              = base_initiale$km_moyen[-1],            #en niveau
+  crise_2008            = base_initiale_2$crise_2008[-1],
+  covid_chute           = base_initiale_2$covid_chute[-1],
+  covid_rebond          = base_initiale_2$covid_rebond[-1],
+  ukraine_2022          = base_initiale_2$ukraine_2022[-1]
+)
+
+```
+
+## stepwise
+```{r}
+# both
+modele_complet_2 <- lm(d_co2 ~ ., data = dplyr::select(base_diff_4, -annee))
+modele0    <- lm(d_co2 ~ 1, data = dplyr::select(base_diff_4, -annee))
+
+stepwise <- stepAIC(modele0,
+                    scope = list(lower = modele0,
+                                 upper = modele_complet_2),
+                    direction = "both")
+summary(stepwise)
+```
+```{r}
+# Forward
+forward <- stepAIC(modele0,
+                   scope = list(lower = modele0,
+                                upper = modele_complet_2),
+                   direction = "forward")
+summary(forward)
+```
+```{r}
+# Backward
+backward <- stepAIC(modele_complet_2,
+                    direction = "backward")
+summary(backward)
+
+```
+## LASSO
+```{r}
+X_2 <- model.matrix(d_co2 ~ ., 
+                  data = dplyr::select(base_diff_4, -annee))[, -1]
+y_2 <- base_diff$d_co2
+
+# Validation croisée pour choisir le lambda optimal
+lasso_cv_2 <- cv.glmnet(X_2, y_2, alpha = 1)
+
+# Graphique pour visualiser le lambda optimal
+plot(lasso_cv_2)
+
+# Coefficients avec lambda minimal (meilleur modèle)
+cat("\n--- Lambda minimal ---\n")
+coef(lasso_cv_2, s = "lambda.min")
+
+# Coefficients avec lambda 1se (modèle plus parcimonieux)
+cat("\n--- Lambda 1se (plus parcimonieux) ---\n")
+coef(lasso_cv_2, s = "lambda.1se")
+```
+## elastic net
+```{r}
+enet_cv_2 <- cv.glmnet(X_2, y_2, alpha = 0.5)
+coef(enet_cv_2, s = "lambda.1se")
+```
+# BIC
+```{r}
+selection_2 <- regsubsets(d_co2 ~ .,
+                        data = dplyr::select(base_diff_4, -annee),
+                        nvmax = 7)
+plot(summary(selection_2)$bic, type = "b")
+which.min(summary(selection_2)$bic)
+coef(selection_2, which.min(summary(selection_2)$bic))
+```
+```{r}
+modele_final_2 <- lm(d_co2 ~ 
+                     d_fossil_fuel +
+                     d_part_industrie + 
+                     d_polarisation + 
+                     d_nuclear +
+                     d_part_train+
+                     d_Trafic_int+
+                     d_Azote +
+                     covid_rebond,
+                   data = base_diff_4)
+summary(modele_final_2)
+AIC(modele_final_2)
+```
+# modele final
+## vérification des hypothèses
+```{r}
+# Autocorrélation des résidus (Breusch-Godfrey)
+# H0 : pas d'autocorrélation
+bg_test <- bgtest(modele_final_2, order = 2)
+print(bg_test)
+
+# p value supérieure à0.05 donc non rejet de HO
+```
+```{r}
+# Hétéroscédasticité (Breusch-Pagan)
+# H0 : homoscédasticité
+bp_test <- bptest(modele_final_2)
+print(bp_test)
+
+# supérieur donc non rejet de H0
+```
+
+```{r}
+# Normalité des résidus (Shapiro-Wilk)
+# H0 : résidus normalement distribués
+sw_test <- shapiro.test(residuals(modele_final_2))
+print(sw_test)
+
+# supérieur donc HO validée
+```
+
+```{r}
+# Multicolinéarité (VIF)
+# VIF > 5 : problème, VIF > 10 : problème grave
+vif(modele_final_2)
+
+# absence multicolinéarité
+```
+```{r}
+# forme fonctionelle
+reset(modele_final_2)
+
+# forme adaptée
+```
+```{r}
+plot(cooks.distance(modele_final_2), type="h")
+# influence de l'année 2020
+```
+```{r}
+modele_final_2 <- lm(d_co2 ~ 
+                     d_fossil_fuel +
+                     d_part_industrie + 
+                     d_polarisation + 
+                     d_nuclear +
+                     d_part_train+
+                     d_Trafic_int+
+                     d_Azote +
+                     covid_rebond+
+                     covid_chute,
+                   data = base_diff_4)
+```
+
+```{r}
+plot(cooks.distance(modele_final_2), type="h")
+# influence corrigée
+```
+
+
+```{r}
+# Graphiques des résidus
+par(mfrow = c(2, 2))
+plot(modele_final_2)
+```
+### endogénéité
+
+```{r}
+# première option
+
+iv_modele <- ivreg(d_co2 ~ d_fossil_fuel + d_part_industrie + 
+                            d_polarisation + d_nuclear + 
+                            d_part_train + d_Trafic_intl + 
+                            d_Azote + covid_rebond + covid_chute 
+                   |
+                   lag(d_fossil_fuel, 1) + lag(d_fossil_fuel, 2) +
+                   lag(d_part_industrie, 1) + lag(d_part_industrie, 2)+
+                   d_polarisation + d_nuclear + 
+                   d_part_train + d_Trafic_intl + 
+                   d_Azote + covid_rebond + covid_chute,
+                   data = base_diff_4)
+summary(iv_modele, diagnostics= TRUE)
+```
+
+# comparaison modele large
+```{r}
+modele_large_2 <- lm(d_co2 ~ 
+                     d_fossil_fuel +
+                     d_part_industrie + 
+                     d_polarisation + 
+                     d_nuclear +
+                     d_part_train+
+                     d_Trafic_int+
+                     d_Azote +
+                     covid_rebond +
+                     covid_chute+
+                     crise_2008+
+                     d_temp_moy+
+                     d_Urban_Pop,
+                   data = base_diff_4)
+summary(modele_large_2)
+```
+## vérification des hypothèses
+```{r}
+# Autocorrélation des résidus (Breusch-Godfrey)
+# H0 : pas d'autocorrélation
+bg_test <- bgtest(modele_large_2, order = 2)
+print(bg_test)
+
+# p value supérieure à0.05 donc non rejet de HO
+```
+```{r}
+# Hétéroscédasticité (Breusch-Pagan)
+# H0 : homoscédasticité
+bp_test <- bptest(modele_large_2)
+print(bp_test)
+
+# supérieur donc non rejet de H0
+```
+
+```{r}
+# Normalité des résidus (Shapiro-Wilk)
+# H0 : résidus normalement distribués
+sw_test <- shapiro.test(residuals(modele_large_2))
+print(sw_test)
+
+# supérieur donc HO validée
+```
+
+```{r}
+# Multicolinéarité (VIF)
+vif(modele_large_2)
+
+# multicolinéarité présente
+```
+```{r}
+# forme fonctionelle
+reset(modele_large_2)
+
+# forme adaptée
+```
+```{r}
+plot(cooks.distance(modele_large_2), type="h")
+```
+```{r}
+AIC(modele_large_2, modele_final_2)
+BIC(modele_large_2, modele_final_2)
+```
+
+# modèle log - linéaire
+```{r}
+modele_log_2 <- lm(log(abs(d_co2)) ~ d_fossil_fuel +
+                     d_part_industrie + 
+                     d_polarisation + 
+                     d_nuclear +
+                     d_part_train+
+                     d_Trafic_int+
+                     d_Azote +
+                     covid_rebond +
+                     covid_chute,
+                 data = base_diff_4)
+summary(modele_log_2)
+```
+
+## vérification des hypothèses
+```{r}
+# Autocorrélation des résidus (Breusch-Godfrey)
+# H0 : pas d'autocorrélation
+bg_test <- bgtest(modele_log_2, order = 2)
+print(bg_test)
+
+# p value supérieure à 0.05 donc non rejet de HO
+```
+```{r}
+# Hétéroscédasticité (Breusch-Pagan)
+# H0 : homoscédasticité
+bp_test <- bptest(modele_log_2)
+print(bp_test)
+
+# supérieur donc non rejet de H0
+```
+
+```{r}
+# Normalité des résidus (Shapiro-Wilk)
+# H0 : résidus normalement distribués
+sw_test <- shapiro.test(residuals(modele_log_2))
+print(sw_test)
+
+# supérieur donc HO validée
+```
+
+```{r}
+# Multicolinéarité (VIF)
+# VIF > 5 : problème, VIF > 10 : problème grave
+vif(modele_log_2)
+
+# absence multicolinéarité
+```
+```{r}
+# forme fonctionelle
+reset(modele_log_2)
+
+# forme adaptée
+```
+```{r}
+plot(cooks.distance(modele_log_2), type="h")
+```
+# modèle log-log
+impossible car différence premières donc log pas possibles
+
+# modèle avec termes quadratiques
+```{r}
+# Modèle quadratique fossil_fuel
+modele_quad_fossil <- lm(d_co2 ~ d_fossil_fuel + I(d_fossil_fuel^2) +
+                                  d_part_industrie + d_polarisation + 
+                                  d_nuclear + d_part_train + d_Trafic_intl + 
+                                  d_Azote + covid_rebond + covid_chute,
+                          data = base_diff_4)
+summary(modele_quad_fossil)
+
+# Modèle quadratique part_industrie
+modele_quad_industrie <- lm(d_co2 ~ d_fossil_fuel +
+                                     d_part_industrie + I(d_part_industrie^2) +
+                                     d_polarisation + d_nuclear + 
+                                     d_part_train + d_Trafic_intl + 
+                                     d_Azote + covid_rebond + covid_chute,
+                             data = base_diff_4)
+summary(modele_quad_industrie)
+
+# Modèle quadratique les deux
+modele_quad_both <- lm(d_co2 ~ d_fossil_fuel + I(d_fossil_fuel^2) +
+                                d_part_industrie + I(d_part_industrie^2) +
+                                d_polarisation + d_nuclear + 
+                                d_part_train + d_Trafic_intl + 
+                                d_Azote + covid_rebond + covid_chute,
+                        data = base_diff_4)
+summary(modele_quad_both)
+
+# Comparaison
+AIC(modele_final_2, modele_quad_fossil, modele_quad_industrie, modele_quad_both)
+BIC(modele_final_2, modele_quad_fossil, modele_quad_industrie, modele_quad_both)
+
+summary(modele_quad_industrie)
+# terme quadratique non significatif
+```
+# modèle interactions
+### 1
+```{r}
+modele_inter4 <- lm(d_co2 ~ d_fossil_fuel * d_part_industrie + 
+                     d_polarisation + 
+                     d_nuclear +
+                     d_part_train+
+                     d_Trafic_int+
+                     d_Azote +
+                     covid_rebond+
+                     covid_chute,
+                    data = base_diff_4)
+summary(modele_inter4)
+```
+## vérification des hypothèses
+```{r}
+# Multicolinéarité (VIF)
+vif(modele_inter4)
+
+# problème multicolinéarité
+
+base_diff_5 <- base_diff_4 %>%
+  mutate(
+    d_fossil_fuel   = d_fossil_fuel - mean(d_fossil_fuel, na.rm = TRUE),
+    d_part_industrie = d_part_industrie - mean(d_part_industrie, na.rm = TRUE)
+  )
+
+modele_inter4_1 <- lm(d_co2 ~ d_fossil_fuel * d_part_industrie + 
+                     d_polarisation + 
+                     d_nuclear +
+                     d_part_train+
+                     d_Trafic_int+
+                     d_Azote +
+                     covid_rebond+
+                     covid_chute,
+                    data = base_diff_5)
+
+vif(modele_inter4_1)
+```
+
+```{r}
+# Autocorrélation des résidus (Breusch-Godfrey)
+# H0 : pas d'autocorrélation
+bg_test <- bgtest(modele_inter4_1, order = 2)
+print(bg_test)
+
+# p value supérieure à0.05 donc non rejet de HO
+```
+
+```{r}
+# Hétéroscédasticité (Breusch-Pagan)
+bp_test <- bptest(modele_inter4_1)
+print(bp_test)
+
+# supérieur donc non rejet de H0
+```
+
+```{r}
+# Normalité des résidus (Shapiro-Wilk)
+sw_test <- shapiro.test(residuals(modele_inter4_1))
+print(sw_test)
+
+# supérieur donc HO validée
+```
+
+```{r}
+# forme fonctionelle
+reset(modele_inter4_1)
+
+# forme adaptée
+```
+```{r}
+plot(cooks.distance(modele_inter4_1), type="h")
+```
+
+### 2
+```{r}
+modele_inter5 <- lm(d_co2 ~  d_fossil_fuel * d_part_train+
+                     d_part_industrie + 
+                     d_polarisation + 
+                     d_nuclear +
+                     d_Trafic_int+
+                     d_Azote +
+                     covid_rebond+
+                     covid_chute,
+                    data = base_diff_4)
+```
+
+## vérification hypothèses
+```{r}
+# Multicolinéarité (VIF)
+vif(modele_inter5)
+
+base_diff_6 <- base_diff_4 %>%
+  mutate(
+    d_fossil_fuel   = d_fossil_fuel - mean(d_fossil_fuel, na.rm = TRUE),
+    d_part_train = d_part_train - mean(d_part_train, na.rm = TRUE)
+  )
+
+modele_inter5_1 <- lm(d_co2 ~ d_fossil_fuel * d_part_train + 
+                     d_part_industrie +
+                     d_polarisation + 
+                     d_nuclear +
+                     d_part_train+
+                     d_Trafic_int+
+                     d_Azote +
+                     covid_rebond+
+                     covid_chute,
+                    data = base_diff_6)
+
+vif(modele_inter5_1)
+
+# absence multicolinéarité
+```
+
+```{r}
+# Autocorrélation des résidus (Breusch-Godfrey)
+bg_test <- bgtest(modele_inter5_1, order = 2)
+print(bg_test)
+
+# p value supérieure à0.05 donc non rejet de HO
+```
+```{r}
+# Hétéroscédasticité (Breusch-Pagan)
+bp_test <- bptest(modele_inter5_1)
+print(bp_test)
+
+# supérieur donc non rejet de H0
+```
+
+```{r}
+# Normalité des résidus (Shapiro-Wilk)
+sw_test <- shapiro.test(residuals(modele_inter5_1))
+print(sw_test)
+
+# supérieur donc HO validée
+```
+
+```{r}
+# forme fonctionelle
+reset(modele_inter5_1)
+
+# forme adaptée
+```
+```{r}
+plot(cooks.distance(modele_inter5_1), type="h")
+```
+
+### 3
+```{r}
+modele_inter6 <- lm(d_co2 ~  d_fossil_fuel +
+                     d_part_industrie * d_polarisation + 
+                     d_nuclear +
+                     d_part_train+
+                     d_Trafic_int+
+                     d_Azote +
+                     covid_rebond+
+                     covid_chute,
+                    data = base_diff_4)
+```
+
+## vérification des hypothèses
+```{r}
+# Multicolinéarité (VIF)
+vif(modele_inter6)
+
+# problème
+
+base_diff_7 <- base_diff_4 %>%
+  mutate(
+    d_polarisation   = d_polarisation - mean(d_polarisation, na.rm = TRUE),
+    d_part_industrie = d_part_industrie - mean(d_part_industrie, na.rm = TRUE)
+  )
+
+modele_inter6_1 <- lm(d_co2 ~ d_fossil_fuel +
+                     d_part_industrie * d_polarisation + 
+                     d_nuclear +
+                     d_part_train+
+                     d_Trafic_int+
+                     d_Azote +
+                     covid_rebond+
+                     covid_chute,
+                    data = base_diff_7)
+
+vif(modele_inter6_1)
+```
+```{r}
+# Autocorrélation des résidus (Breusch-Godfrey)
+bg_test <- bgtest(modele_inter6_1, order = 2)
+print(bg_test)
+
+# p value supérieure à0.05 donc non rejet de HO
+```
+```{r}
+# Hétéroscédasticité (Breusch-Pagan)
+bp_test <- bptest(modele_inter6_1)
+print(bp_test)
+
+# supérieur donc non rejet de H0
+```
+
+```{r}
+# Normalité des résidus (Shapiro-Wilk)
+sw_test <- shapiro.test(residuals(modele_inter6_1))
+print(sw_test)
+
+# supérieur donc HO validée
+```
+
+```{r}
+# forme fonctionelle
+reset(modele_inter6_1)
+
+# forme adaptée
+```
+```{r}
+plot(cooks.distance(modele_inter6_1), type="h")
+```
+```{r}
+# AIC et BIC
+AIC(modele_final_2, modele_inter4_1, modele_inter5_1, modele_inter6_1)
+BIC(modele_final_2, modele_inter4_1, modele_inter5_1, modele_inter6_1)
+
+# R² ajusté
+summary(modele_final_2)$adj.r.squared
+summary(modele_inter4_1)$adj.r.squared
+summary(modele_inter5_1)$adj.r.squared
+summary(modele_inter6_1)$adj.r.squared
+```
+
+
